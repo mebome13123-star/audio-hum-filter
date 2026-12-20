@@ -1,111 +1,108 @@
-"""Эксперимент с сетевым гулом и чистым эталоном."""
-import argparse
+"""Обработка файлов, синтетическая модель и серия измерений."""
 import csv
 from pathlib import Path
-
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from time import perf_counter
 import numpy as np
-import soundfile as sf
-from scipy import signal
+from . import audioio, plots, synth
+from .metrics import levels, snr
+from .processing import apply, filters
 
 ROOT = Path(__file__).resolve().parents[1]
-FREQS = np.arange(50, 501, 50)
+FREQS = np.arange(50,501,50)
 
 
-def reference(path):
-    if path:
-        audio, fs = sf.read(path, always_2d=True)
-        return audio.mean(axis=1), fs
-    # Последовательность гласных звуков с меняющимся основным тоном.
-    fs = 16000
-    t = np.arange(5 * fs) / fs
-    pitch = 128 + 16 * np.sin(2 * np.pi * 0.6 * t)
-    phase = 2 * np.pi * np.cumsum(pitch) / fs
-    voice = sum(np.sin(k * phase) / k for k in range(1, 21))
-    envelope = np.sin(np.pi * (t % 1)) ** 2
-    return voice * envelope, fs
+def process(path: Path, out: Path, method: str = "both", q: float = 30,
+            f0: float = 50, harmonics: int = 10, cutoff: float = 150,
+            reference: Path | None = None, allow_long: bool = False) -> dict:
+    """Обрабатывает запись без подмешивания помех и без изменения оригинала."""
+    out.mkdir(parents=True,exist_ok=True)
+    x,fs,info = audioio.read(path,allow_long)
+    if not 1 <= harmonics <= 100 or not 1 <= f0 < fs/2:
+        raise ValueError("Нужно от 1 до 100 гармоник и частота от 1 Гц")
+    freq = f0*np.arange(1,harmonics+1)
+    bank = filters(fs,freq,q,cutoff)
+    if method not in ("both","notch","highpass","analyze"):
+        raise ValueError("Неизвестный метод")
+    selected = {k:v for k,v in bank.items() if method in ("both",k)}
+    ref = None
+    if reference:
+        ref,rate,_ = audioio.read(reference,allow_long)
+        if rate != fs or len(ref) != len(x):
+            raise ValueError("У эталона и входа должны совпадать частота и длина")
+    prefix = out / path.stem
+    before = levels(x,fs,freq)
+    tracks = {"Исходная запись":x}
+    info += [f"Окно Ханна 40 мс для STFT. Q={q:g}, ФВЧ {cutoff:g} Гц.",
+             "Пики до фильтрации (Гц, дБFS):",
+             "  ".join(f"{f:g}: {v:.2f}" for f,v in zip(freq,before))]
+    if ref is None:
+        info.append("Нет чистого эталона. SNR не вычисляется.")
+    else:
+        info.append(f"SNR до: {snr(ref,x):.2f} дБ")
+    if len(x)/fs < 1:
+        info.append("Короткая запись: оценки гармоник могут быть неточны.")
+    result = {}
+    for name,sos in selected.items():
+        dest = out / f"{path.stem}_{name}.wav"
+        if dest.resolve() in {p.resolve() for p in (path,reference) if p}:
+            raise ValueError("Выходной файл совпадает с исходным или эталоном")
+        y = audioio.write(dest,apply(x,sos),fs)
+        tracks["Каскад режекторов" if name=="notch" else "ФВЧ"] = y
+        after = levels(y,fs,freq)
+        drops = before-after
+        result[name] = drops
+        info.append(f"{name}: минимальная разность пиков {min(drops):.2f} дБ")
+        if name == "notch" and min(drops) < 30:
+            info.append("Порог 30 дБ достигнут не на всех частотах. Проверьте исходные пики.")
+        if ref is not None:
+            info.append(f"SNR после {name}: {snr(ref,y):.2f} дБ")
+        with (out / f"{path.stem}_{name}_peaks.csv").open("w",newline="",encoding="utf-8") as file:
+            table = csv.writer(file)
+            table.writerow(["frequency_hz","before_dbfs","after_dbfs","drop_db"])
+            table.writerows(zip(freq,before,after,drops))
+    if selected:
+        plots.response(selected,fs,max(freq[-1],cutoff),out / f"{path.stem}_response.png")
+    plots.compare(tracks,fs,prefix)
+    text = "\n".join(info)
+    print(text)
+    (out / f"{path.stem}_info.txt").write_text(text+"\n",encoding="utf-8")
+    return result
 
 
-def rms(x):
-    return np.sqrt(np.mean(x ** 2))
+def demo(out: Path, q: float = 30) -> dict:
+    """Создаёт эталон и смесь с гулом -20 дБFS и белым шумом -40 дБFS."""
+    out.mkdir(parents=True,exist_ok=True)
+    clean = np.tile(.30*synth.voice(),3)
+    ref = out / "clean.wav"
+    noisy = out / "hum_voice.wav"
+    audioio.write(ref,clean,synth.FS)
+    audioio.write(noisy,synth.mixture(clean,synth.FS,FREQS,-20),synth.FS)
+    return process(noisy,out,q=q,reference=ref)
 
 
-def snr(clean, estimate):
-    return 20 * np.log10(rms(clean) / max(rms(estimate - clean), 1e-14))
-
-
-def suppression(hum, residual, fs):
-    # Отбрасываем переходные процессы и берём целое число секунд.
-    start = fs // 5
-    seconds = (len(hum) - 2 * start) // fs
-    def peaks(x):
-        spectrum = np.fft.rfft(x[start:start + seconds * fs])
-        return np.abs(spectrum[FREQS * seconds])
-    return 20 * np.log10(peaks(hum) / np.maximum(peaks(residual), 1e-14))
-
-
-def plot_spectrum(before, after, fs, path):
-    fig, ax = plt.subplots(figsize=(9, 3.2), layout="constrained")
-    for x, label, color in [(before, "С гулом", "#c95520"), (after, "После фильтра", "#006b72")]:
-        freq, power = signal.welch(x, fs, nperseg=fs)
-        ax.plot(freq, 10 * np.log10(power + 1e-16), label=label, color=color, lw=1.3)
-    ax.set(xlim=(0, 550), xlabel="Частота, Гц", ylabel="Плотность мощности, дБ/Гц")
-    ax.set_xticks(np.arange(0, 551, 50))
-    ax.grid(alpha=0.2)
-    ax.legend(ncol=2, loc="lower left")
-    fig.savefig(path, dpi=135)
-    plt.close(fig)
-
-
-def run(wav=None, q=30, level=0, out=ROOT / "out" / "sound"):
-    clean, fs = reference(wav)
-    if fs < 2000 or len(clean) < 2 * fs or not np.isfinite(clean).all() or rms(clean) < 1e-10:
-        raise ValueError("Нужна запись со звуком длиной от 2 с и частотой от 2000 Гц")
-    if not 1 <= q <= 500 or not -60 <= level <= 20:
-        raise ValueError("Выбери Q от 1 до 500 и уровень от -60 до 20 дБ")
-    out.mkdir(parents=True, exist_ok=True)
-    t = np.arange(len(clean)) / fs
-    hum = sum(np.sin(2 * np.pi * f * t) * 50 / f for f in FREQS)
-    hum *= rms(clean) / rms(hum)  # при 0 дБ гул и эталон равны по RMS
-    filters = {"HP150": signal.butter(4, 150, "highpass", fs=fs, output="sos")}
-    for quality in sorted({10, 30, 60, q}):
-        filters[f"Q{quality:g}"] = np.array([
-            np.concatenate(signal.iirnotch(f, quality, fs)) for f in FREQS
-        ])
-
-    tracks = {"clean": clean, "before": clean + hum * 10 ** (level / 20)}
-    with (out / "metrics.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.writer(file)
-        writer.writerow(["method", "level_db", "snr_before", "snr_after", "min_drop_db",
-                         *[f"drop_{f}_hz" for f in FREQS]])
-        for name, sos in filters.items():
-            # Гул известен, поэтому можно измерить его отдельно от голоса.
-            drops = suppression(hum, signal.sosfiltfilt(sos, hum), fs)
-            for db in sorted({-20, -10, 0, level}):
-                noisy = clean + hum * 10 ** (db / 20)
-                result = signal.sosfiltfilt(sos, noisy)
-                values = [snr(clean, noisy), snr(clean, result), min(drops), *drops]
-                writer.writerow([name, db, *[round(v, 3) for v in values]])
-                if db == level:
-                    print(f"{name}: SNR {values[0]:.1f} → {values[1]:.1f} дБ, "
-                          f"минимальное подавление {min(drops):.1f} дБ")
-                    if name == f"Q{q:g}":
-                        tracks["after"] = result
-                    if name == "HP150":
-                        tracks["highpass"] = result
-    # Одинаковое усиление сохраняет соотношение громкостей файлов.
-    gain = 0.9 / max(np.max(np.abs(x)) for x in tracks.values())
-    for name, samples in tracks.items():
-        sf.write(out / f"{name}.wav", samples * gain, fs, subtype="PCM_16")
-    plot_spectrum(tracks["before"], tracks["after"], fs, out / "spectrum.png")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wav", type=Path, help="Свой чистый WAV, к нему программа добавит гул")
-    parser.add_argument("--q", type=float, default=30)
-    parser.add_argument("--level", type=float, default=0)
-    parser.add_argument("--out", type=Path, default=ROOT / "out" / "sound")
-    run(**vars(parser.parse_args()))
+def sweep(out: Path) -> None:
+    """Меняет Q, настройку частоты и уровень фона. Повторяет ФВЧ при каждом уровне."""
+    out.mkdir(parents=True,exist_ok=True)
+    fs = synth.FS
+    ref = np.tile(.30*synth.voice(),3)
+    target = out / "experiments.csv"
+    with target.open("w",newline="",encoding="utf-8") as file:
+        table = csv.writer(file)
+        table.writerow(["file","method","level_dbfs","tuning_hz","q","snr_before",
+                        "snr_after","min_drop_db","time_ms",*[f"drop_{f}" for f in FREQS]])
+        for level in (-30,-20,-10):
+            name = f"model_{level}dBFS.wav"
+            x = audioio.write(out/name,synth.mixture(ref,fs,FREQS,level),fs)
+            before = levels(x,fs,FREQS)
+            cases = [("notch",hz,q) for hz in (49.9,50,50.1) for q in (5,15,30,60)]
+            for method,hz,q in cases + [("highpass",50,30)]:
+                sos = filters(fs,FREQS*hz/50,q)[method]
+                start = perf_counter()
+                y = apply(x,sos)
+                elapsed = 1000*(perf_counter()-start)
+                drops = before-levels(y,fs,FREQS)
+                table.writerow([name,method,level,hz if method=="notch" else "",
+                                q if method=="notch" else "",
+                                *np.round([snr(ref,x),snr(ref,y),min(drops),elapsed,*drops],4)])
+    plots.study(target)
+    print(f"Таблица экспериментов: {target}")

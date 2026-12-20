@@ -1,9 +1,16 @@
-"""Запуск эксперимента с начальными параметрами."""
-from pathlib import Path
-
-from src import sound
-
+"""Запуск из PyCharm без аргументов."""
+from src.sound import ROOT, demo, sweep
+from shutil import copyfile
 
 if __name__ == "__main__":
-    sound.run()
-    print("Результаты:", Path(__file__).resolve().parent / "out" / "sound")
+    folder = ROOT / "out" / "sound"
+    demo(folder)
+    sweep(folder)
+    # Короткие имена для быстрого прослушивания в PyCharm.
+    for source, alias in [("hum_voice.wav","before.wav"),
+                          ("hum_voice_notch.wav","after.wav"),
+                          ("hum_voice_highpass.wav","highpass.wav"),
+                          ("hum_voice_spectrum.png","spectrum.png"),
+                          ("experiments.csv","metrics.csv")]:
+        copyfile(folder/source, folder/alias)
+    print("Результаты:", folder)
