@@ -50,8 +50,18 @@ def repeat(path: Path, dest: Path) -> None:
             print("Пропуск дополнительной смеси из-за возможной перегрузки")
 
 
-if __name__=="__main__":
-    path = Path(sys.argv[1]) if len(sys.argv)>1 else ROOT/"private"/"osr.wav"
+def speech_demo(dest: Path = ROOT/"out"/"speech") -> None:
+    """Обрабатывает семь секунд из Open Speech Repository без доступа к сети."""
+    path = ROOT/"data"/"osr.wav"
+    print("Реальная речь: Open Speech Repository, OSR_us_000_0010_8k.wav")
+    repeat(path,dest)
+    print("Результаты для речи:",dest)
+
+
+if __name__=="__main__" and len(sys.argv)==1:
+    speech_demo()
+elif __name__=="__main__":
+    path = Path(sys.argv[1])
     if not path.is_file():
-        raise SystemExit("Укажите запись после real_examples.py или положите её в private/osr.wav")
+        raise SystemExit("Укажите существующую запись после real_examples.py")
     repeat(path,ROOT/"private"/"real")

@@ -1,6 +1,7 @@
 """Запуск из PyCharm без аргументов."""
 from src.sound import ROOT, demo, sweep
 from shutil import copyfile
+from real_examples import speech_demo
 
 if __name__ == "__main__":
     folder = ROOT / "out" / "sound"
@@ -14,3 +15,4 @@ if __name__ == "__main__":
                           ("experiments.csv","metrics.csv")]:
         copyfile(folder/source, folder/alias)
     print("Результаты:", folder)
+    speech_demo()

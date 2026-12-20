@@ -9,6 +9,7 @@ from io import StringIO
 import numpy as np
 import soundfile as sf
 from main import main
+from real_examples import speech_demo
 from src import audioio, sound
 from src.metrics import rms, snr
 
@@ -37,6 +38,23 @@ class AudioTests(unittest.TestCase):
         self.assertTrue(np.all(20*np.log10(a/b) >= 30))
         for name in ["spectrum","spectrogram","wave","fragment","response"]:
             self.assertGreater((self.out/f"hum_voice_{name}.png").stat().st_size,1000)
+
+    def test_speech(self) -> None:
+        """Проверяет результат обработки семи секунд открытой записи."""
+        speech_demo(self.out)
+        ref,fs = sf.read(sound.ROOT/"data"/"osr.wav")
+        self.assertEqual((len(ref),fs),(56000,8000))
+        scores = []
+        for name in ("osr_hum", "osr_hum_notch", "osr_hum_highpass"):
+            y,rate = sf.read(self.out/(name+".wav"))
+            self.assertEqual((len(y),rate),(len(ref),fs))
+            self.assertLess(abs(y).max(),1)
+            scores.append(snr(ref,y))
+        self.assertGreater(scores[1],max(scores[0],scores[2]))
+        with (self.out/"osr_hum_notch_peaks.csv").open() as file:
+            drops = [float(row["drop_db"]) for row in csv.DictReader(file)]
+        self.assertEqual(len(drops),10)
+        self.assertGreaterEqual(min(drops),30)
 
     def test_study(self) -> None:
         """Проверяет полноту и настройку опытов."""

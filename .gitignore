@@ -11,4 +11,7 @@ out/external/
 ~$*
 *.docx
 !report.docx
-!out/sound/hum_voice.wav
+!data/osr.wav
+!out/speech/osr_hum.wav
+!out/speech/osr_hum_notch.wav
+!out/speech/osr_hum_highpass.wav
