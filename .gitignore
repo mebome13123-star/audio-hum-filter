@@ -1,0 +1,10 @@
+.venv/
+.idea/
+__pycache__/
+out/experiments/
+*.pyc
+*.wav
+!out/sound/before.wav
+!out/sound/after.wav
+!out/sound/clean.wav
+!out/sound/highpass.wav
